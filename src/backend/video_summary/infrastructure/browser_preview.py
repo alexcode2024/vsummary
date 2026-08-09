@@ -4,6 +4,7 @@ import json
 import subprocess
 from pathlib import Path
 from typing import Callable, Protocol
+from uuid import uuid4
 
 
 BROWSER_PREVIEW_SOURCE_SUFFIXES = frozenset({".ts", ".m2ts"})
@@ -22,8 +23,7 @@ class FfmpegBrowserPreviewGenerator:
     def generate(self, source_path: Path, output_path: Path) -> Path:
         video_codec, audio_codec = self._probe_codecs(source_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path = output_path.with_name(f"{output_path.stem}.tmp{output_path.suffix}")
-        temporary_path.unlink(missing_ok=True)
+        temporary_path = output_path.with_name(f"{output_path.stem}.{uuid4().hex}.tmp{output_path.suffix}")
         command = [
             "ffmpeg", "-nostdin", "-y", "-i", str(source_path),
             "-map", "0:v:0", "-map", "0:a:0?",

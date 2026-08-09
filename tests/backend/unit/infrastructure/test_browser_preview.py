@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event, Lock
 
 import pytest
 
@@ -27,6 +29,33 @@ class RecordingRunner:
             raise subprocess.CalledProcessError(1, command, stderr="conversion failed")
         Path(command[-1]).write_bytes(b"mp4")
         return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+
+class InterleavingRunner:
+    def __init__(self) -> None:
+        self.first_temporary_ready = Event()
+        self.release_first = Event()
+        self.temporary_paths: list[Path] = []
+        self._guard = Lock()
+
+    def __call__(self, command: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
+        if command[0] == "ffprobe":
+            streams = [
+                {"codec_type": "video", "codec_name": "h264"},
+                {"codec_type": "audio", "codec_name": "aac"},
+            ]
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps({"streams": streams}), stderr="")
+        temporary_path = Path(command[-1])
+        with self._guard:
+            self.temporary_paths.append(temporary_path)
+            call_number = len(self.temporary_paths)
+        if call_number == 1:
+            temporary_path.write_bytes(b"first preview")
+            self.first_temporary_ready.set()
+            if not self.release_first.wait(timeout=5):
+                raise TimeoutError("未释放第一个 FFmpeg 调用")
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        raise subprocess.CalledProcessError(1, command, stderr="conversion failed")
 
 
 def _generate(tmp_path: Path, runner: RecordingRunner) -> list[str]:
@@ -86,3 +115,43 @@ def test_failed_conversion_preserves_existing_preview(tmp_path: Path) -> None:
 
     assert output.read_bytes() == b"existing preview"
     assert not (tmp_path / "preview.tmp.mp4").exists()
+
+
+def test_each_generation_uses_unique_mp4_temporary_path(tmp_path: Path) -> None:
+    source = tmp_path / "lesson.ts"
+    source.write_bytes(b"source")
+    output = tmp_path / "preview.mp4"
+    runner = RecordingRunner()
+    generator = FfmpegBrowserPreviewGenerator(runner=runner)
+
+    generator.generate(source, output)
+    generator.generate(source, output)
+
+    temporary_paths = [Path(command[-1]) for command in runner.commands if command[0] == "ffmpeg"]
+    assert len(set(temporary_paths)) == 2
+    assert all(path.suffix == ".mp4" for path in temporary_paths)
+
+
+def test_failed_generation_does_not_delete_another_calls_temporary_file(tmp_path: Path) -> None:
+    source = tmp_path / "lesson.ts"
+    source.write_bytes(b"source")
+    output = tmp_path / "preview.mp4"
+    output.write_bytes(b"existing preview")
+    runner = InterleavingRunner()
+    generator = FfmpegBrowserPreviewGenerator(runner=runner)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(generator.generate, source, output)
+        assert runner.first_temporary_ready.wait(timeout=5)
+        second = executor.submit(generator.generate, source, output)
+        with pytest.raises(ValueError, match="无法生成浏览器兼容预览"):
+            second.result(timeout=5)
+        try:
+            assert runner.temporary_paths[0].read_bytes() == b"first preview"
+            assert output.read_bytes() == b"existing preview"
+        finally:
+            runner.release_first.set()
+        assert first.result(timeout=5) == output
+
+    assert output.read_bytes() == b"first preview"
+    assert all(not path.exists() for path in runner.temporary_paths)

@@ -22,7 +22,7 @@
     ``<root_dir>/workspace/<series_id>/<video_id>/notes.json``
 
 线程安全：笔记的 CRUD 通过 `KeyedLockManager` 按 `(series_id, video_id)`
-串行化；其他路径不做并发控制，依赖上层用例的互斥。
+串行化；本地媒体导入通过独立锁管理器按 `series_id` 串行化。
 """
 
 from __future__ import annotations
@@ -87,7 +87,7 @@ class FileSystemVideoWorkspace:
     关键不变量：
         - `videos/<series_id>/` 内的媒体文件名（不含后缀）即 `video_id`；
         - `workspace/<series_id>/<video_id>/` 存放该视频的所有制品；
-        - 笔记的并发写受 `KeyedLockManager` 保护，其他写操作依赖上层互斥。
+        - 笔记和本地导入的并发写分别受独立的 `KeyedLockManager` 保护。
     """
 
     def __init__(
@@ -106,6 +106,7 @@ class FileSystemVideoWorkspace:
         self._browser_preview_generator = browser_preview_generator or FfmpegBrowserPreviewGenerator()
         self._notes_locks = KeyedLockManager()
         self._content_locks = KeyedLockManager()
+        self._import_locks = KeyedLockManager()
 
     def get_workspace(self) -> WorkspaceDTO:
         """返回工作区自身的 DTO：id 取根目录名，title 经标题化处理。"""
@@ -718,34 +719,39 @@ class FileSystemVideoWorkspace:
             ValueError: 标题为空/不合法、命名空间冲突或媒体重复。
         """
         series_id = _normalize_series_id(title)
-        if series_id == PLAYGROUND_SERIES_ID:
-            raise ValueError("Playground 请使用单独的“添加 Playground 媒体”入口。")
-        series_dir = self._videos_dir / series_id
-        linked_meta_path = self._workspace_dir / series_id / LINKED_SERIES_META_FILE
-        if series_dir.exists() or linked_meta_path.exists():
-            raise ValueError(f"系列已存在：{series_id}")
-        normalized_files = _normalize_import_files(files)
-        self._validate_browser_preview_conflicts(
-            series_id,
-            [Path(filename) for filename, _ in normalized_files],
-        )
-
-        try:
-            series_dir.mkdir(parents=True, exist_ok=False)
-            self._write_series_meta(series_id, title.strip(), storage_mode="copy")
-            self._copy_video_streams(series_dir=series_dir, files=files)
-            return LibrarySeriesDTO(
-                id=series_id,
-                title=title.strip(),
-                videos=self._list_videos_for_series(series_dir),
+        with self._import_locks.hold(series_id):
+            if series_id == PLAYGROUND_SERIES_ID:
+                raise ValueError("Playground 请使用单独的“添加 Playground 媒体”入口。")
+            series_dir = self._videos_dir / series_id
+            linked_meta_path = self._workspace_dir / series_id / LINKED_SERIES_META_FILE
+            if series_dir.exists() or linked_meta_path.exists():
+                raise ValueError(f"系列已存在：{series_id}")
+            normalized_files = _normalize_import_files(files)
+            self._validate_browser_preview_conflicts(
+                series_id,
+                [Path(filename) for filename, _ in normalized_files],
             )
-        except Exception:
-            if series_dir.exists():
-                shutil.rmtree(series_dir)
             meta_path = self._workspace_dir / series_id / SERIES_META_FILE
-            if meta_path.exists():
-                meta_path.unlink()
-            raise
+            series_dir_created = False
+            meta_created = False
+
+            try:
+                series_dir.mkdir(parents=True, exist_ok=False)
+                series_dir_created = True
+                self._write_series_meta(series_id, title.strip(), storage_mode="copy")
+                meta_created = True
+                self._copy_video_streams(series_dir=series_dir, files=files)
+                return LibrarySeriesDTO(
+                    id=series_id,
+                    title=title.strip(),
+                    videos=self._list_videos_for_series(series_dir),
+                )
+            except Exception:
+                if series_dir_created and series_dir.exists():
+                    shutil.rmtree(series_dir)
+                if meta_created and meta_path.exists():
+                    meta_path.unlink()
+                raise
 
     def import_local_series_from_paths(
         self,
@@ -757,35 +763,40 @@ class FileSystemVideoWorkspace:
         """从原始媒体路径新建系列，复制或创建硬链接。"""
         normalized_mode = _require_storage_mode(storage_mode)
         series_id = _normalize_series_id(title)
-        if series_id == PLAYGROUND_SERIES_ID:
-            raise ValueError("Playground 请使用单独的“添加 Playground 媒体”入口。")
-        series_dir = self._videos_dir / series_id
-        linked_meta_path = self._workspace_dir / series_id / LINKED_SERIES_META_FILE
-        if series_dir.exists() or linked_meta_path.exists():
-            raise ValueError(f"系列已存在：{series_id}")
-        normalized_paths = _normalize_media_paths(source_paths)
-        self._validate_browser_preview_conflicts(series_id, normalized_paths)
-
-        try:
-            series_dir.mkdir(parents=True, exist_ok=False)
-            self._write_series_meta(series_id, title.strip(), storage_mode=normalized_mode)
-            self._import_media_paths(
-                series_dir=series_dir,
-                source_paths=source_paths,
-                storage_mode=normalized_mode,
-            )
-            return LibrarySeriesDTO(
-                id=series_id,
-                title=title.strip(),
-                videos=self._list_videos_for_series(series_dir),
-            )
-        except Exception:
-            if series_dir.exists():
-                shutil.rmtree(series_dir)
+        with self._import_locks.hold(series_id):
+            if series_id == PLAYGROUND_SERIES_ID:
+                raise ValueError("Playground 请使用单独的“添加 Playground 媒体”入口。")
+            series_dir = self._videos_dir / series_id
+            linked_meta_path = self._workspace_dir / series_id / LINKED_SERIES_META_FILE
+            if series_dir.exists() or linked_meta_path.exists():
+                raise ValueError(f"系列已存在：{series_id}")
+            normalized_paths = _normalize_media_paths(source_paths)
+            self._validate_browser_preview_conflicts(series_id, normalized_paths)
             meta_path = self._workspace_dir / series_id / SERIES_META_FILE
-            if meta_path.exists():
-                meta_path.unlink()
-            raise
+            series_dir_created = False
+            meta_created = False
+
+            try:
+                series_dir.mkdir(parents=True, exist_ok=False)
+                series_dir_created = True
+                self._write_series_meta(series_id, title.strip(), storage_mode=normalized_mode)
+                meta_created = True
+                self._import_media_paths(
+                    series_dir=series_dir,
+                    source_paths=source_paths,
+                    storage_mode=normalized_mode,
+                )
+                return LibrarySeriesDTO(
+                    id=series_id,
+                    title=title.strip(),
+                    videos=self._list_videos_for_series(series_dir),
+                )
+            except Exception:
+                if series_dir_created and series_dir.exists():
+                    shutil.rmtree(series_dir)
+                if meta_created and meta_path.exists():
+                    meta_path.unlink()
+                raise
 
     def import_local_playground_videos(self, *, files: list[tuple[str, object]]) -> list[LibraryVideoCardDTO]:
         """把媒体导入到 Playground 系列（无独立 series_id 标题，不检查去重）。
@@ -796,21 +807,23 @@ class FileSystemVideoWorkspace:
         Returns:
             新增到 Playground 系列下的视频卡片列表。
         """
-        series_dir = self._videos_dir / PLAYGROUND_SERIES_ID
-        series_dir.mkdir(parents=True, exist_ok=True)
-        imported_paths = self._copy_video_streams(series_dir=series_dir, files=files)
-        return [self._build_local_video_card(PLAYGROUND_SERIES_ID, path) for path in imported_paths]
+        with self._import_locks.hold(PLAYGROUND_SERIES_ID):
+            series_dir = self._videos_dir / PLAYGROUND_SERIES_ID
+            series_dir.mkdir(parents=True, exist_ok=True)
+            imported_paths = self._copy_video_streams(series_dir=series_dir, files=files)
+            return [self._build_local_video_card(PLAYGROUND_SERIES_ID, path) for path in imported_paths]
 
     def import_local_playground_videos_from_paths(self, *, source_paths: list[Path]) -> list[LibraryVideoCardDTO]:
         """从本机路径复制媒体到 Playground；Playground 固定使用复制模式。"""
-        series_dir = self._videos_dir / PLAYGROUND_SERIES_ID
-        series_dir.mkdir(parents=True, exist_ok=True)
-        imported_paths = self._import_media_paths(
-            series_dir=series_dir,
-            source_paths=source_paths,
-            storage_mode="copy",
-        )
-        return [self._build_local_video_card(PLAYGROUND_SERIES_ID, path) for path in imported_paths]
+        with self._import_locks.hold(PLAYGROUND_SERIES_ID):
+            series_dir = self._videos_dir / PLAYGROUND_SERIES_ID
+            series_dir.mkdir(parents=True, exist_ok=True)
+            imported_paths = self._import_media_paths(
+                series_dir=series_dir,
+                source_paths=source_paths,
+                storage_mode="copy",
+            )
+            return [self._build_local_video_card(PLAYGROUND_SERIES_ID, path) for path in imported_paths]
 
     def import_local_series_videos(self, *, series_id: str, files: list[tuple[str, object]]) -> list[LibraryVideoCardDTO]:
         """把媒体追加到既有本地系列；Playground 系列则转交 playground 入口。
@@ -825,16 +838,17 @@ class FileSystemVideoWorkspace:
         Raises:
             ValueError: 系列不存在或导入文件名与现有媒体冲突。
         """
-        if series_id == PLAYGROUND_SERIES_ID:
-            return self.import_local_playground_videos(files=files)
-        if not self._series_exists(series_id):
-            raise ValueError(f"系列不存在：{series_id}")
-        if self._read_series_storage_mode(series_id) == "hardlink":
-            raise ValueError("该系列使用硬链接，请通过本机路径选择器添加媒体。")
-        series_dir = self._videos_dir / series_id
-        series_dir.mkdir(parents=True, exist_ok=True)
-        imported_paths = self._copy_video_streams(series_dir=series_dir, files=files)
-        return [self._build_local_video_card(series_id, path) for path in imported_paths]
+        with self._import_locks.hold(series_id):
+            if series_id == PLAYGROUND_SERIES_ID:
+                return self.import_local_playground_videos(files=files)
+            if not self._series_exists(series_id):
+                raise ValueError(f"系列不存在：{series_id}")
+            if self._read_series_storage_mode(series_id) == "hardlink":
+                raise ValueError("该系列使用硬链接，请通过本机路径选择器添加媒体。")
+            series_dir = self._videos_dir / series_id
+            series_dir.mkdir(parents=True, exist_ok=True)
+            imported_paths = self._copy_video_streams(series_dir=series_dir, files=files)
+            return [self._build_local_video_card(series_id, path) for path in imported_paths]
 
     def import_local_series_videos_from_paths(
         self,
@@ -843,18 +857,19 @@ class FileSystemVideoWorkspace:
         source_paths: list[Path],
     ) -> list[LibraryVideoCardDTO]:
         """从本机路径追加媒体，并继承系列存储方式。"""
-        if series_id == PLAYGROUND_SERIES_ID:
-            return self.import_local_playground_videos_from_paths(source_paths=source_paths)
-        if not self._series_exists(series_id):
-            raise ValueError(f"系列不存在：{series_id}")
-        series_dir = self._videos_dir / series_id
-        series_dir.mkdir(parents=True, exist_ok=True)
-        imported_paths = self._import_media_paths(
-            series_dir=series_dir,
-            source_paths=source_paths,
-            storage_mode=self._read_series_storage_mode(series_id),
-        )
-        return [self._build_local_video_card(series_id, path) for path in imported_paths]
+        with self._import_locks.hold(series_id):
+            if series_id == PLAYGROUND_SERIES_ID:
+                return self.import_local_playground_videos_from_paths(source_paths=source_paths)
+            if not self._series_exists(series_id):
+                raise ValueError(f"系列不存在：{series_id}")
+            series_dir = self._videos_dir / series_id
+            series_dir.mkdir(parents=True, exist_ok=True)
+            imported_paths = self._import_media_paths(
+                series_dir=series_dir,
+                source_paths=source_paths,
+                storage_mode=self._read_series_storage_mode(series_id),
+            )
+            return [self._build_local_video_card(series_id, path) for path in imported_paths]
 
     def _list_videos_for_series(self, series_dir: Path) -> list[LibraryVideoCardDTO]:
         """把系列目录下的所有媒体文件包装为本地视频卡片；同 stem 重复则抛错。"""

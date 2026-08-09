@@ -37,7 +37,7 @@ def test_transport_stream_preview_returns_cached_mp4(tmp_path: Path) -> None:
 
 
 def test_ts_preview_returns_cached_mp4(tmp_path: Path) -> None:
-    source = tmp_path / "lesson.ts"
+    source = tmp_path / "lesson.TS"
     source.write_bytes(b"original")
     output_dir = tmp_path / "workspace" / "s1" / "lesson"
     output_dir.mkdir(parents=True)
@@ -75,7 +75,7 @@ def test_mp4_preview_returns_original_file(tmp_path: Path) -> None:
 
 
 def test_transport_stream_export_returns_original_file(tmp_path: Path) -> None:
-    source = tmp_path / "lesson.m2ts"
+    source = tmp_path / "lesson.M2TS"
     source.write_bytes(b"original")
     output_dir = tmp_path / "workspace" / "s1" / "lesson"
     output_dir.mkdir(parents=True)
@@ -86,4 +86,4 @@ def test_transport_stream_export_returns_original_file(tmp_path: Path) -> None:
 
     assert response.status_code == 200
     assert response.content == b"original"
-    assert "lesson.m2ts" in response.headers["content-disposition"]
+    assert "lesson.M2TS" in response.headers["content-disposition"]

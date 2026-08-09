@@ -47,7 +47,6 @@ class FfmpegBrowserPreviewGenerator:
             return output_path
         except (OSError, subprocess.CalledProcessError, ValueError) as error:
             temporary_path.unlink(missing_ok=True)
-            output_path.unlink(missing_ok=True)
             detail = getattr(error, "stderr", None) or str(error)
             raise ValueError(f"无法生成浏览器兼容预览：{source_path.name}：{detail}") from error
 

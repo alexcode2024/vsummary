@@ -73,3 +73,16 @@ def test_failed_conversion_removes_temporary_preview(tmp_path: Path) -> None:
 
     assert not output.exists()
     assert not (tmp_path / "preview.tmp.mp4").exists()
+
+
+def test_failed_conversion_preserves_existing_preview(tmp_path: Path) -> None:
+    source = tmp_path / "broken.ts"
+    source.write_bytes(b"source")
+    output = tmp_path / "preview.mp4"
+    output.write_bytes(b"existing preview")
+
+    with pytest.raises(ValueError, match="无法生成浏览器兼容预览"):
+        FfmpegBrowserPreviewGenerator(runner=RecordingRunner(fail_ffmpeg=True)).generate(source, output)
+
+    assert output.read_bytes() == b"existing preview"
+    assert not (tmp_path / "preview.tmp.mp4").exists()

@@ -236,6 +236,34 @@ def test_new_series_path_conflict_preserves_existing_metadata(tmp_path: Path) ->
     assert not (tmp_path / "videos" / series_id).exists()
 
 
+@pytest.mark.parametrize("entrypoint", ["paths", "uploads"])
+def test_new_series_import_rejects_existing_metadata(tmp_path: Path, entrypoint: str) -> None:
+    series_id = "Metadata Course"
+    meta_path = tmp_path / "workspace" / series_id / "series_meta.json"
+    meta_path.parent.mkdir(parents=True)
+    original_metadata = b"existing metadata"
+    meta_path.write_bytes(original_metadata)
+    source_path = tmp_path / "lesson.mp4"
+    source_path.write_bytes(b"source")
+    workspace = FileSystemVideoWorkspace(tmp_path)
+
+    with pytest.raises(ValueError, match="系列已存在"):
+        if entrypoint == "paths":
+            workspace.import_local_series_from_paths(
+                title=series_id,
+                source_paths=[source_path],
+                storage_mode="copy",
+            )
+        else:
+            workspace.import_local_series(
+                title=series_id,
+                files=[("lesson.mp4", ReadForbiddenStream(b"source"))],
+            )
+
+    assert meta_path.read_bytes() == original_metadata
+    assert not (tmp_path / "videos" / series_id).exists()
+
+
 class LocalMediaImportTests(unittest.TestCase):
     def test_import_local_series_accepts_audio_files(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

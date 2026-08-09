@@ -3,19 +3,52 @@ from __future__ import annotations
 import io
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier, BrokenBarrierError, Lock
+from threading import Barrier, Event, Lock
 from typing import Callable
 
 import pytest
 
+from backend.video_summary.infrastructure.storage import filesystem_video_workspace as workspace_module
 from backend.video_summary.infrastructure.storage.filesystem_video_workspace import FileSystemVideoWorkspace
 
 
-class RecordingPreviewGenerator:
+class BlockingPreviewGenerator:
+    def __init__(self) -> None:
+        self.started = Event()
+        self.release = Event()
+
     def generate(self, source_path: Path, output_path: Path) -> Path:
+        self.started.set()
+        if not self.release.wait(timeout=5):
+            raise TimeoutError("未释放预览生成调用")
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_bytes(b"preview")
         return output_path
+
+
+class CriticalSectionWorkspace(FileSystemVideoWorkspace):
+    def __init__(self, root_dir: Path, generator: BlockingPreviewGenerator) -> None:
+        super().__init__(root_dir, browser_preview_generator=generator)
+        self.observe_imports = False
+        self.second_critical_entry = Event()
+        self._critical_guard = Lock()
+        self._critical_entries = 0
+        self._observed_series_id = ""
+
+    def _series_exists(self, series_id: str) -> bool:
+        if self.observe_imports and series_id.casefold() == self._observed_series_id.casefold():
+            return True
+        return super()._series_exists(series_id)
+
+    def _copy_video_streams(self, *, series_dir: Path, files: list[tuple[str, object]]) -> list[Path]:
+        if self.observe_imports:
+            with self._critical_guard:
+                self._critical_entries += 1
+                entry_number = self._critical_entries
+            if entry_number == 2:
+                self.second_critical_entry.set()
+                raise ValueError("第二个事务进入导入关键区")
+        return super()._copy_video_streams(series_dir=series_dir, files=files)
 
 
 class PreflightBarrierWorkspace(FileSystemVideoWorkspace):
@@ -41,41 +74,45 @@ def _capture_result(operation: Callable[[], object]) -> object:
         return error
 
 
-def test_concurrent_same_name_ts_append_keeps_winner_artifacts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    generator = RecordingPreviewGenerator()
-    workspace = FileSystemVideoWorkspace(tmp_path, browser_preview_generator=generator)
+def test_import_lock_key_casefolds_series_id() -> None:
+    assert workspace_module._import_lock_key("Course") == workspace_module._import_lock_key("course")
+
+
+@pytest.mark.parametrize("second_series_id", ["Existing Course", "existing course"])
+def test_import_lock_serializes_same_and_case_variant_keys(tmp_path: Path, second_series_id: str) -> None:
+    generator = BlockingPreviewGenerator()
+    workspace = CriticalSectionWorkspace(tmp_path, generator)
     series = workspace.import_local_series(
         title="Existing Course",
         files=[("existing.mp4", io.BytesIO(b"existing"))],
     )
-    target_path = tmp_path / "videos" / series.id / "lesson.ts"
-    open_barrier = Barrier(2)
-    original_open = Path.open
+    workspace.observe_imports = True
+    workspace._observed_series_id = series.id
+    second_submitted = Event()
 
-    def synchronized_open(path: Path, mode: str = "r", *args: object, **kwargs: object):
-        if path == target_path and mode == "wb":
-            try:
-                open_barrier.wait(timeout=1)
-            except BrokenBarrierError:
-                pass
-        return original_open(path, mode, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", synchronized_open)
-
-    def append() -> object:
+    def append(target_series_id: str) -> object:
         return workspace.import_local_series_videos(
-            series_id=series.id,
+            series_id=target_series_id,
             files=[("lesson.ts", io.BytesIO(b"original"))],
         )
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        results = list(executor.map(lambda _: _capture_result(append), range(2)))
+    def append_second() -> object:
+        second_submitted.set()
+        return append(second_series_id)
 
-    successes = [result for result in results if not isinstance(result, Exception)]
-    failures = [result for result in results if isinstance(result, Exception)]
-    assert len(successes) == 1
-    assert len(failures) == 1
-    assert "目标目录中已存在同名媒体" in str(failures[0])
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(_capture_result, lambda: append(series.id))
+        assert generator.started.wait(timeout=5)
+        second = executor.submit(_capture_result, append_second)
+        assert second_submitted.wait(timeout=5)
+        assert not workspace.second_critical_entry.wait(timeout=0.2)
+        generator.release.set()
+        first_result = first.result(timeout=5)
+        second_result = second.result(timeout=5)
+
+    assert not isinstance(first_result, Exception)
+    assert isinstance(second_result, ValueError)
+    assert workspace.second_critical_entry.is_set()
     assert (tmp_path / "videos" / series.id / "lesson.ts").read_bytes() == b"original"
     assert (tmp_path / "workspace" / series.id / "lesson" / "preview.mp4").read_bytes() == b"preview"
 

@@ -719,11 +719,12 @@ class FileSystemVideoWorkspace:
             ValueError: 标题为空/不合法、命名空间冲突或媒体重复。
         """
         series_id = _normalize_series_id(title)
-        with self._import_locks.hold(series_id):
+        with self._import_locks.hold(_import_lock_key(series_id)):
             if series_id == PLAYGROUND_SERIES_ID:
                 raise ValueError("Playground 请使用单独的“添加 Playground 媒体”入口。")
             series_dir = self._videos_dir / series_id
             linked_meta_path = self._workspace_dir / series_id / LINKED_SERIES_META_FILE
+            meta_path = self._workspace_dir / series_id / SERIES_META_FILE
             if series_dir.exists() or linked_meta_path.exists():
                 raise ValueError(f"系列已存在：{series_id}")
             normalized_files = _normalize_import_files(files)
@@ -731,7 +732,8 @@ class FileSystemVideoWorkspace:
                 series_id,
                 [Path(filename) for filename, _ in normalized_files],
             )
-            meta_path = self._workspace_dir / series_id / SERIES_META_FILE
+            if meta_path.exists():
+                raise ValueError(f"系列已存在：{series_id}")
             series_dir_created = False
             meta_created = False
 
@@ -763,16 +765,18 @@ class FileSystemVideoWorkspace:
         """从原始媒体路径新建系列，复制或创建硬链接。"""
         normalized_mode = _require_storage_mode(storage_mode)
         series_id = _normalize_series_id(title)
-        with self._import_locks.hold(series_id):
+        with self._import_locks.hold(_import_lock_key(series_id)):
             if series_id == PLAYGROUND_SERIES_ID:
                 raise ValueError("Playground 请使用单独的“添加 Playground 媒体”入口。")
             series_dir = self._videos_dir / series_id
             linked_meta_path = self._workspace_dir / series_id / LINKED_SERIES_META_FILE
+            meta_path = self._workspace_dir / series_id / SERIES_META_FILE
             if series_dir.exists() or linked_meta_path.exists():
                 raise ValueError(f"系列已存在：{series_id}")
             normalized_paths = _normalize_media_paths(source_paths)
             self._validate_browser_preview_conflicts(series_id, normalized_paths)
-            meta_path = self._workspace_dir / series_id / SERIES_META_FILE
+            if meta_path.exists():
+                raise ValueError(f"系列已存在：{series_id}")
             series_dir_created = False
             meta_created = False
 
@@ -807,7 +811,7 @@ class FileSystemVideoWorkspace:
         Returns:
             新增到 Playground 系列下的视频卡片列表。
         """
-        with self._import_locks.hold(PLAYGROUND_SERIES_ID):
+        with self._import_locks.hold(_import_lock_key(PLAYGROUND_SERIES_ID)):
             series_dir = self._videos_dir / PLAYGROUND_SERIES_ID
             series_dir.mkdir(parents=True, exist_ok=True)
             imported_paths = self._copy_video_streams(series_dir=series_dir, files=files)
@@ -815,7 +819,7 @@ class FileSystemVideoWorkspace:
 
     def import_local_playground_videos_from_paths(self, *, source_paths: list[Path]) -> list[LibraryVideoCardDTO]:
         """从本机路径复制媒体到 Playground；Playground 固定使用复制模式。"""
-        with self._import_locks.hold(PLAYGROUND_SERIES_ID):
+        with self._import_locks.hold(_import_lock_key(PLAYGROUND_SERIES_ID)):
             series_dir = self._videos_dir / PLAYGROUND_SERIES_ID
             series_dir.mkdir(parents=True, exist_ok=True)
             imported_paths = self._import_media_paths(
@@ -838,7 +842,7 @@ class FileSystemVideoWorkspace:
         Raises:
             ValueError: 系列不存在或导入文件名与现有媒体冲突。
         """
-        with self._import_locks.hold(series_id):
+        with self._import_locks.hold(_import_lock_key(series_id)):
             if series_id == PLAYGROUND_SERIES_ID:
                 return self.import_local_playground_videos(files=files)
             if not self._series_exists(series_id):
@@ -857,7 +861,7 @@ class FileSystemVideoWorkspace:
         source_paths: list[Path],
     ) -> list[LibraryVideoCardDTO]:
         """从本机路径追加媒体，并继承系列存储方式。"""
-        with self._import_locks.hold(series_id):
+        with self._import_locks.hold(_import_lock_key(series_id)):
             if series_id == PLAYGROUND_SERIES_ID:
                 return self.import_local_playground_videos_from_paths(source_paths=source_paths)
             if not self._series_exists(series_id):
@@ -1356,6 +1360,11 @@ class FileSystemVideoWorkspace:
 def _is_media_file(path: Path) -> bool:
     """判断路径是否指向一个支持的媒体文件（白名单后缀 + is_file）。"""
     return path.is_file() and path.suffix.lower() in MEDIA_SUFFIXES
+
+
+def _import_lock_key(series_id: str) -> str:
+    """为 Windows 大小写不敏感的系列路径生成统一导入锁键。"""
+    return series_id.casefold()
 
 
 def _notes_lock_key(series_id: str, video_id: str) -> str:

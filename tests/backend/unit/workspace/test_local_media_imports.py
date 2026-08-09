@@ -5,7 +5,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from backend.video_summary.infrastructure.storage.filesystem_video_workspace import FileSystemVideoWorkspace
+from backend.video_summary.infrastructure.storage.filesystem_video_workspace import (
+    FileSystemVideoWorkspace,
+    _is_media_suffix,
+)
+
+
+def test_transport_stream_suffixes_are_supported_case_insensitively() -> None:
+    assert _is_media_suffix(".ts")
+    assert _is_media_suffix(".M2TS")
 
 
 class LocalMediaImportTests(unittest.TestCase):

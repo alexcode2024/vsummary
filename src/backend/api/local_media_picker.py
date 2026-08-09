@@ -8,7 +8,11 @@ from threading import Lock
 
 _PICKER_LOCK = Lock()
 _FILE_TYPES = [
-    ("媒体文件", "*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.mp3 *.wav *.m4a *.aac *.flac *.ogg *.opus *.wma"),
+    (
+        "媒体文件",
+        "*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.ts *.m2ts "
+        "*.mp3 *.wav *.m4a *.aac *.flac *.ogg *.opus *.wma",
+    ),
     ("所有文件", "*.*"),
 ]
 

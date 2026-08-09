@@ -5,6 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+
 from backend.video_summary.infrastructure.storage.filesystem_video_workspace import (
     FileSystemVideoWorkspace,
     _is_media_suffix,
@@ -14,6 +16,75 @@ from backend.video_summary.infrastructure.storage.filesystem_video_workspace imp
 def test_transport_stream_suffixes_are_supported_case_insensitively() -> None:
     assert _is_media_suffix(".ts")
     assert _is_media_suffix(".M2TS")
+
+
+class RecordingPreviewGenerator:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.calls: list[tuple[Path, Path]] = []
+
+    def generate(self, source_path: Path, output_path: Path) -> Path:
+        self.calls.append((source_path, output_path))
+        if self.fail:
+            raise ValueError("preview failed")
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"preview")
+        return output_path
+
+
+def test_import_m2ts_creates_cached_preview_and_keeps_original(tmp_path: Path) -> None:
+    source_path = tmp_path / "lesson.M2TS"
+    source_path.write_bytes(b"original")
+    generator = RecordingPreviewGenerator()
+    workspace = FileSystemVideoWorkspace(tmp_path, browser_preview_generator=generator)
+
+    series = workspace.import_local_series_from_paths(
+        title="Transport Course",
+        source_paths=[source_path],
+        storage_mode="copy",
+    )
+
+    imported = tmp_path / "videos" / series.id / "lesson.M2TS"
+    preview = tmp_path / "workspace" / series.id / "lesson" / "preview.mp4"
+    assert imported.read_bytes() == b"original"
+    assert preview.read_bytes() == b"preview"
+    assert generator.calls == [(imported, preview)]
+
+
+def test_ts_preview_failure_rolls_back_imported_batch(tmp_path: Path) -> None:
+    source_path = tmp_path / "broken.ts"
+    source_path.write_bytes(b"original")
+    series_id = "Broken Course"
+    workspace = FileSystemVideoWorkspace(
+        tmp_path,
+        browser_preview_generator=RecordingPreviewGenerator(fail=True),
+    )
+
+    with pytest.raises(ValueError, match="preview failed"):
+        workspace.import_local_series_from_paths(
+            title=series_id,
+            source_paths=[source_path],
+            storage_mode="hardlink",
+        )
+
+    assert source_path.read_bytes() == b"original"
+    assert not (tmp_path / "videos" / series_id).exists()
+    assert not (tmp_path / "workspace" / series_id / "broken" / "preview.mp4").exists()
+
+
+def test_mp4_import_does_not_generate_compatibility_preview(tmp_path: Path) -> None:
+    source_path = tmp_path / "ready.mp4"
+    source_path.write_bytes(b"video")
+    generator = RecordingPreviewGenerator()
+    workspace = FileSystemVideoWorkspace(tmp_path, browser_preview_generator=generator)
+
+    workspace.import_local_series_from_paths(
+        title="MP4 Course",
+        source_paths=[source_path],
+        storage_mode="copy",
+    )
+
+    assert generator.calls == []
 
 
 class LocalMediaImportTests(unittest.TestCase):

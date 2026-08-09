@@ -36,6 +36,11 @@ from uuid import uuid4
 from backend.shared.filesystem import KeyedLockManager, atomic_write_text
 from backend.video_summary.generation.renderers import parse_markdown
 from backend.video_summary.generation.schemas import TranscriptSegmentPayload
+from backend.video_summary.infrastructure.browser_preview import (
+    BROWSER_PREVIEW_SOURCE_SUFFIXES,
+    BrowserPreviewGenerator,
+    FfmpegBrowserPreviewGenerator,
+)
 from backend.video_summary.library.markdown_exports import parse_transcript_markdown
 from backend.video_summary.infrastructure.rag.agent_memory.document_schema import SeriesCatalogPayload
 from backend.video_summary.library.constants import PLAYGROUND_SERIES_ID
@@ -85,7 +90,11 @@ class FileSystemVideoWorkspace:
         - 笔记的并发写受 `KeyedLockManager` 保护，其他写操作依赖上层互斥。
     """
 
-    def __init__(self, root_dir: Path) -> None:
+    def __init__(
+        self,
+        root_dir: Path,
+        browser_preview_generator: BrowserPreviewGenerator | None = None,
+    ) -> None:
         """记录工作区根目录、计算 `videos/` 与 `workspace/` 子目录路径。
 
         Args:
@@ -94,6 +103,7 @@ class FileSystemVideoWorkspace:
         self._root_dir = root_dir
         self._videos_dir = root_dir / "videos"
         self._workspace_dir = root_dir / "workspace"
+        self._browser_preview_generator = browser_preview_generator or FfmpegBrowserPreviewGenerator()
         self._notes_locks = KeyedLockManager()
         self._content_locks = KeyedLockManager()
 
@@ -980,6 +990,24 @@ class FileSystemVideoWorkspace:
             return "ready"
         return _UNTRANSCRIBABLE_STATUS if payload.get("transcription_status") == _UNTRANSCRIBABLE_STATUS else "ready"
 
+    def _prepare_browser_previews(self, series_id: str, media_paths: list[Path]) -> None:
+        """为浏览器无法直接播放的媒体生成缓存预览。"""
+        for media_path in media_paths:
+            if media_path.suffix.lower() not in BROWSER_PREVIEW_SOURCE_SUFFIXES:
+                continue
+            preview_path = self._workspace_dir / series_id / media_path.stem / "preview.mp4"
+            self._browser_preview_generator.generate(media_path, preview_path)
+
+    def _rollback_imported_media(self, series_id: str, media_paths: list[Path]) -> None:
+        """移除当前批次写入的媒体与预览缓存。"""
+        for media_path in media_paths:
+            media_path.unlink(missing_ok=True)
+            output_dir = self._workspace_dir / series_id / media_path.stem
+            (output_dir / "preview.tmp.mp4").unlink(missing_ok=True)
+            (output_dir / "preview.mp4").unlink(missing_ok=True)
+            if output_dir.is_dir() and not any(output_dir.iterdir()):
+                output_dir.rmdir()
+
     def _copy_video_streams(self, *, series_dir: Path, files: list[tuple[str, object]]) -> list[Path]:
         """把 `[(filename, stream), ...]` 复制到目标系列目录中。
 
@@ -1006,15 +1034,20 @@ class FileSystemVideoWorkspace:
             raise ValueError(f"目标目录中已存在同名媒体：{', '.join(conflicting_stems)}")
 
         copied_paths: list[Path] = []
-        for filename, stream in normalized_files:
-            target_path = series_dir / filename
-            if target_path.exists():
-                raise ValueError(f"目标目录中已存在文件：{filename}")
-            if hasattr(stream, "seek"):
-                stream.seek(0)
-            with target_path.open("wb") as handle:
-                shutil.copyfileobj(stream, handle)
-            copied_paths.append(target_path)
+        try:
+            for filename, stream in normalized_files:
+                target_path = series_dir / filename
+                if target_path.exists():
+                    raise ValueError(f"目标目录中已存在文件：{filename}")
+                copied_paths.append(target_path)
+                if hasattr(stream, "seek"):
+                    stream.seek(0)
+                with target_path.open("wb") as handle:
+                    shutil.copyfileobj(stream, handle)
+            self._prepare_browser_previews(series_dir.name, copied_paths)
+        except Exception:
+            self._rollback_imported_media(series_dir.name, copied_paths)
+            raise
         return copied_paths
 
     def _import_media_paths(
@@ -1038,16 +1071,19 @@ class FileSystemVideoWorkspace:
         try:
             for source_path in normalized_paths:
                 target_path = series_dir / source_path.name
+                imported_paths.append(target_path)
                 if storage_mode == "hardlink":
                     target_path.hardlink_to(source_path)
                 else:
                     shutil.copyfile(source_path, target_path)
-                imported_paths.append(target_path)
+            self._prepare_browser_previews(series_dir.name, imported_paths)
         except OSError as error:
-            for imported_path in imported_paths:
-                imported_path.unlink()
+            self._rollback_imported_media(series_dir.name, imported_paths)
             action = "创建硬链接" if storage_mode == "hardlink" else "复制媒体"
             raise ValueError(f"{action}失败：{error}") from error
+        except Exception:
+            self._rollback_imported_media(series_dir.name, imported_paths)
+            raise
         return imported_paths
 
     def save_linked_series(self, series: LinkedSeries) -> None:

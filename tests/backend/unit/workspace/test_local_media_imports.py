@@ -11,6 +11,7 @@ from backend.video_summary.infrastructure.storage.filesystem_video_workspace imp
     FileSystemVideoWorkspace,
     _is_media_suffix,
 )
+from backend.video_summary.library.constants import PLAYGROUND_SERIES_ID
 
 
 def test_transport_stream_suffixes_are_supported_case_insensitively() -> None:
@@ -30,6 +31,11 @@ class RecordingPreviewGenerator:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_bytes(b"preview")
         return output_path
+
+
+class ReadForbiddenStream(io.BytesIO):
+    def read(self, *args: object, **kwargs: object) -> bytes:
+        raise AssertionError("预检失败时不应读取上传流")
 
 
 def test_import_m2ts_creates_cached_preview_and_keeps_original(tmp_path: Path) -> None:
@@ -84,6 +90,56 @@ def test_mp4_import_does_not_generate_compatibility_preview(tmp_path: Path) -> N
         storage_mode="copy",
     )
 
+    assert generator.calls == []
+
+
+def test_stream_import_rejects_existing_preview_before_reading_batch(tmp_path: Path) -> None:
+    generator = RecordingPreviewGenerator()
+    workspace = FileSystemVideoWorkspace(tmp_path, browser_preview_generator=generator)
+    series = workspace.import_local_series(
+        title="Existing Course",
+        files=[("existing.mp4", io.BytesIO(b"existing"))],
+    )
+    preview = tmp_path / "workspace" / series.id / "blocked" / "preview.mp4"
+    preview.parent.mkdir(parents=True)
+    preview.write_bytes(b"old preview")
+
+    with pytest.raises(ValueError, match="已存在浏览器预览"):
+        workspace.import_local_series_videos(
+            series_id=series.id,
+            files=[
+                ("first.mp4", ReadForbiddenStream(b"first")),
+                ("blocked.ts", io.BytesIO(b"blocked")),
+            ],
+        )
+
+    assert preview.read_bytes() == b"old preview"
+    assert not (tmp_path / "videos" / series.id / "first.mp4").exists()
+    assert not (tmp_path / "videos" / series.id / "blocked.ts").exists()
+    assert generator.calls == []
+
+
+def test_path_import_rejects_existing_playground_preview_before_writing_batch(tmp_path: Path) -> None:
+    first_source = tmp_path / "first.mp4"
+    blocked_source = tmp_path / "blocked.ts"
+    first_source.write_bytes(b"first source")
+    blocked_source.write_bytes(b"blocked source")
+    generator = RecordingPreviewGenerator()
+    workspace = FileSystemVideoWorkspace(tmp_path, browser_preview_generator=generator)
+    preview = tmp_path / "workspace" / PLAYGROUND_SERIES_ID / "blocked" / "preview.mp4"
+    preview.parent.mkdir(parents=True)
+    preview.write_bytes(b"old preview")
+
+    with pytest.raises(ValueError, match="已存在浏览器预览"):
+        workspace.import_local_playground_videos_from_paths(
+            source_paths=[first_source, blocked_source],
+        )
+
+    assert preview.read_bytes() == b"old preview"
+    assert first_source.read_bytes() == b"first source"
+    assert blocked_source.read_bytes() == b"blocked source"
+    assert not (tmp_path / "videos" / PLAYGROUND_SERIES_ID / "first.mp4").exists()
+    assert not (tmp_path / "videos" / PLAYGROUND_SERIES_ID / "blocked.ts").exists()
     assert generator.calls == []
 
 

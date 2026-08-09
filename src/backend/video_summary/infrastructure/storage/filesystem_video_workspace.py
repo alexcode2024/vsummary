@@ -998,6 +998,17 @@ class FileSystemVideoWorkspace:
             preview_path = self._workspace_dir / series_id / media_path.stem / "preview.mp4"
             self._browser_preview_generator.generate(media_path, preview_path)
 
+    def _validate_browser_preview_conflicts(self, series_id: str, media_paths: list[Path]) -> None:
+        """拒绝覆盖导入前已存在的浏览器预览。"""
+        conflicting_names = [
+            media_path.name
+            for media_path in media_paths
+            if media_path.suffix.lower() in BROWSER_PREVIEW_SOURCE_SUFFIXES
+            and (self._workspace_dir / series_id / media_path.stem / "preview.mp4").exists()
+        ]
+        if conflicting_names:
+            raise ValueError(f"目标目录中已存在浏览器预览：{', '.join(conflicting_names)}")
+
     def _rollback_imported_media(self, series_id: str, media_paths: list[Path]) -> None:
         """移除当前批次写入的媒体与预览缓存。"""
         for media_path in media_paths:
@@ -1032,6 +1043,10 @@ class FileSystemVideoWorkspace:
         conflicting_stems = sorted(existing_stems.intersection(incoming_stems))
         if conflicting_stems:
             raise ValueError(f"目标目录中已存在同名媒体：{', '.join(conflicting_stems)}")
+        self._validate_browser_preview_conflicts(
+            series_dir.name,
+            [series_dir / filename for filename, _ in normalized_files],
+        )
 
         copied_paths: list[Path] = []
         try:
@@ -1060,6 +1075,10 @@ class FileSystemVideoWorkspace:
         """将本机媒体路径按系列指定的方式写入目标目录。"""
         normalized_paths = _normalize_media_paths(source_paths)
         _validate_media_names(series_dir, [path.name for path in normalized_paths])
+        self._validate_browser_preview_conflicts(
+            series_dir.name,
+            [series_dir / path.name for path in normalized_paths],
+        )
         if storage_mode == "hardlink":
             target_device = series_dir.stat().st_dev
             unsupported_paths = [path for path in normalized_paths if path.stat().st_dev != target_device]

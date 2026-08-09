@@ -45,6 +45,7 @@ from backend.api.schemas.responses import (
 from backend.api.schemas.sse import stream_progress_events
 from backend.bilibili.ytdlp_bilibili import build_video_download_task_id
 from backend.video_summary.infrastructure.video_summary_runtime import AsrModelNotReadyError
+from backend.video_summary.infrastructure.browser_preview import BROWSER_PREVIEW_SOURCE_SUFFIXES
 from backend.video_summary.domain.models import ManualTranscriptInput
 from backend.video_summary.generation.usecases.generate_summary import GenerateCancelledError
 from backend.video_summary.infrastructure.subtitle_transcripts import parse_srt_transcript
@@ -704,15 +705,23 @@ def preview_video(series_id: str, video_id: str, container: ApiContainerDep) -> 
         container: FastAPI 依赖注入的 API 容器。
 
     Returns:
-        FileResponse，直接返回原始视频文件。
+        FileResponse；TS/M2TS 返回缓存的 MP4，其余格式返回原始视频文件。
 
     Raises:
         HTTPException(404): 视频不存在。
+        HTTPException(409): TS/M2TS 的浏览器兼容预览不存在。
     """
     source = container.get_video_source.run(series_id, video_id)
     if source is None:
         raise HTTPException(status_code=404, detail=f"video not found '{series_id}/{video_id}'")
-    return FileResponse(source.source_path)
+    preview_path = source.source_path
+    media_type = None
+    if source.source_path.suffix.lower() in BROWSER_PREVIEW_SOURCE_SUFFIXES:
+        preview_path = source.output_dir / "preview.mp4"
+        if not preview_path.is_file():
+            raise HTTPException(status_code=409, detail=f"浏览器兼容预览不存在：{series_id}/{video_id}")
+        media_type = "video/mp4"
+    return FileResponse(preview_path, media_type=media_type)
 
 
 @router.post("/api/videos/{series_id}/{video_id}/generate")

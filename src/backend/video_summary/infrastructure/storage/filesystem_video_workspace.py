@@ -724,6 +724,11 @@ class FileSystemVideoWorkspace:
         linked_meta_path = self._workspace_dir / series_id / LINKED_SERIES_META_FILE
         if series_dir.exists() or linked_meta_path.exists():
             raise ValueError(f"系列已存在：{series_id}")
+        normalized_files = _normalize_import_files(files)
+        self._validate_browser_preview_conflicts(
+            series_id,
+            [Path(filename) for filename, _ in normalized_files],
+        )
 
         try:
             series_dir.mkdir(parents=True, exist_ok=False)
@@ -758,6 +763,8 @@ class FileSystemVideoWorkspace:
         linked_meta_path = self._workspace_dir / series_id / LINKED_SERIES_META_FILE
         if series_dir.exists() or linked_meta_path.exists():
             raise ValueError(f"系列已存在：{series_id}")
+        normalized_paths = _normalize_media_paths(source_paths)
+        self._validate_browser_preview_conflicts(series_id, normalized_paths)
 
         try:
             series_dir.mkdir(parents=True, exist_ok=False)
@@ -1004,7 +1011,10 @@ class FileSystemVideoWorkspace:
             media_path.name
             for media_path in media_paths
             if media_path.suffix.lower() in BROWSER_PREVIEW_SOURCE_SUFFIXES
-            and (self._workspace_dir / series_id / media_path.stem / "preview.mp4").exists()
+            and any(
+                (self._workspace_dir / series_id / media_path.stem / preview_name).exists()
+                for preview_name in ("preview.mp4", "preview.tmp.mp4")
+            )
         ]
         if conflicting_names:
             raise ValueError(f"目标目录中已存在浏览器预览：{', '.join(conflicting_names)}")
@@ -1013,6 +1023,8 @@ class FileSystemVideoWorkspace:
         """移除当前批次写入的媒体与预览缓存。"""
         for media_path in media_paths:
             media_path.unlink(missing_ok=True)
+            if media_path.suffix.lower() not in BROWSER_PREVIEW_SOURCE_SUFFIXES:
+                continue
             output_dir = self._workspace_dir / series_id / media_path.stem
             (output_dir / "preview.tmp.mp4").unlink(missing_ok=True)
             (output_dir / "preview.mp4").unlink(missing_ok=True)

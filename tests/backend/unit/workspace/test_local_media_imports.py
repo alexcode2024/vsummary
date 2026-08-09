@@ -143,6 +143,99 @@ def test_path_import_rejects_existing_playground_preview_before_writing_batch(tm
     assert generator.calls == []
 
 
+def test_rollback_preserves_mp4_preview_when_ts_preview_generation_fails(tmp_path: Path) -> None:
+    workspace = FileSystemVideoWorkspace(
+        tmp_path,
+        browser_preview_generator=RecordingPreviewGenerator(fail=True),
+    )
+    series = workspace.import_local_series(
+        title="Existing Course",
+        files=[("existing.mp4", io.BytesIO(b"existing"))],
+    )
+    preview = tmp_path / "workspace" / series.id / "ordinary" / "preview.mp4"
+    preview.parent.mkdir(parents=True)
+    preview.write_bytes(b"old mp4 preview")
+
+    with pytest.raises(ValueError, match="preview failed"):
+        workspace.import_local_series_videos(
+            series_id=series.id,
+            files=[
+                ("ordinary.mp4", io.BytesIO(b"ordinary")),
+                ("broken.ts", io.BytesIO(b"broken")),
+            ],
+        )
+
+    assert preview.read_bytes() == b"old mp4 preview"
+    assert not (tmp_path / "videos" / series.id / "ordinary.mp4").exists()
+    assert not (tmp_path / "videos" / series.id / "broken.ts").exists()
+
+
+def test_stream_import_rejects_existing_preview_temp_before_writing_media(tmp_path: Path) -> None:
+    workspace = FileSystemVideoWorkspace(tmp_path, browser_preview_generator=RecordingPreviewGenerator())
+    series = workspace.import_local_series(
+        title="Existing Course",
+        files=[("existing.mp4", io.BytesIO(b"existing"))],
+    )
+    preview_temp = tmp_path / "workspace" / series.id / "blocked" / "preview.tmp.mp4"
+    preview_temp.parent.mkdir(parents=True)
+    preview_temp.write_bytes(b"old temp preview")
+
+    with pytest.raises(ValueError, match="已存在浏览器预览"):
+        workspace.import_local_series_videos(
+            series_id=series.id,
+            files=[("blocked.ts", ReadForbiddenStream(b"blocked"))],
+        )
+
+    assert preview_temp.read_bytes() == b"old temp preview"
+    assert not (tmp_path / "videos" / series.id / "blocked.ts").exists()
+
+
+def test_new_series_stream_conflict_preserves_existing_metadata(tmp_path: Path) -> None:
+    series_id = "New Stream Course"
+    meta_path = tmp_path / "workspace" / series_id / "series_meta.json"
+    preview = tmp_path / "workspace" / series_id / "blocked" / "preview.mp4"
+    meta_path.parent.mkdir(parents=True)
+    meta_path.write_bytes(b"old metadata")
+    preview.parent.mkdir(parents=True)
+    preview.write_bytes(b"old preview")
+    workspace = FileSystemVideoWorkspace(tmp_path, browser_preview_generator=RecordingPreviewGenerator())
+
+    with pytest.raises(ValueError, match="已存在浏览器预览"):
+        workspace.import_local_series(
+            title=series_id,
+            files=[("blocked.ts", ReadForbiddenStream(b"blocked"))],
+        )
+
+    assert meta_path.read_bytes() == b"old metadata"
+    assert preview.read_bytes() == b"old preview"
+    assert not (tmp_path / "videos" / series_id).exists()
+
+
+def test_new_series_path_conflict_preserves_existing_metadata(tmp_path: Path) -> None:
+    series_id = "New Path Course"
+    source_path = tmp_path / "blocked.ts"
+    source_path.write_bytes(b"source")
+    meta_path = tmp_path / "workspace" / series_id / "series_meta.json"
+    preview = tmp_path / "workspace" / series_id / "blocked" / "preview.mp4"
+    meta_path.parent.mkdir(parents=True)
+    meta_path.write_bytes(b"old metadata")
+    preview.parent.mkdir(parents=True)
+    preview.write_bytes(b"old preview")
+    workspace = FileSystemVideoWorkspace(tmp_path, browser_preview_generator=RecordingPreviewGenerator())
+
+    with pytest.raises(ValueError, match="已存在浏览器预览"):
+        workspace.import_local_series_from_paths(
+            title=series_id,
+            source_paths=[source_path],
+            storage_mode="copy",
+        )
+
+    assert meta_path.read_bytes() == b"old metadata"
+    assert preview.read_bytes() == b"old preview"
+    assert source_path.read_bytes() == b"source"
+    assert not (tmp_path / "videos" / series_id).exists()
+
+
 class LocalMediaImportTests(unittest.TestCase):
     def test_import_local_series_accepts_audio_files(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

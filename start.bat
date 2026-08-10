@@ -59,7 +59,15 @@ if errorlevel 1 (
     exit /b 1
 )
 
-start "vsummary-backend" cmd /k set "PATH=%ENV_PATH%;%ENV_PATH%\Library\bin;%ENV_PATH%\Scripts;%PATH%" ^&^& cd /d "%ROOT%\src" ^&^& "%PYTHON%" -m backend.api.http.server --host 127.0.0.1 --port 8001
+start "vsummary-backend" cmd /k set "PATH=%ENV_PATH%;%ENV_PATH%\Library\bin;%ENV_PATH%\Scripts;%PATH%" ^&^& cd /d "%ROOT%\src" ^&^& "%PYTHON%" -m backend.api.http.server --host 0.0.0.0 --port 8001
+echo Waiting for backend readiness...
+powershell -NoProfile -Command "$deadline = (Get-Date).AddSeconds(60); do { try { $response = Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:8001/api/health' -TimeoutSec 2 -ErrorAction Stop; if ($response.StatusCode -eq 200) { exit 0 } } catch {}; Start-Sleep -Milliseconds 500 } while ((Get-Date) -lt $deadline); exit 1"
+if errorlevel 1 (
+    echo [error] Backend did not become ready within 60 seconds.
+    echo Check the vsummary-backend window for details.
+    pause
+    exit /b 1
+)
 start "vsummary-frontend" cmd /k cd /d "%FRONTEND%" ^&^& npm run dev
 
 echo Backend:  http://127.0.0.1:8001

@@ -1,4 +1,5 @@
 import {
+  cancelRagModelDownload,
   cancelFasterWhisperModelDownload,
   downloadFasterWhisperModel,
   downloadRagModel,
@@ -19,6 +20,7 @@ import { normalizeUiSettings, resetUiSettings } from "./workspaceState";
 const PROVIDER_TEXT_SETTING_KEYS = new Set(["openaiBaseUrl", "openaiModel", "hfEndpoint"]);
 const ASR_TEXT_SETTING_KEYS = new Set(["asrBaseUrl", "asrCloudModel"]);
 const DOWNLOAD_FAILURE_VISIBLE_MS = 4000;
+const HUGGINGFACE_OFFICIAL_ENDPOINT = "https://huggingface.co";
 
 function isCompletedDownloadStatus(payload) {
   return payload?.status === "completed" || payload?.downloaded === true;
@@ -30,6 +32,12 @@ function isFailedDownloadStatus(payload) {
 
 function isCancelledDownloadStatus(payload) {
   return payload?.status === "cancelled";
+}
+
+function canLoadLocalAsrModels(provider, runtimeCapabilities) {
+  return provider !== "aliyun_bailian" && (
+    provider !== "faster_whisper" || runtimeCapabilities?.fasterWhisperAvailable !== false
+  );
 }
 
 function scheduleFailureClear(dispatch, action) {
@@ -66,6 +74,15 @@ export function createWorkspaceSettingsActions({ state, dispatch }) {
   async function onChangeSetting(key, value) {
     if (PROVIDER_TEXT_SETTING_KEYS.has(key) || ASR_TEXT_SETTING_KEYS.has(key)) {
       dispatch({ type: "workspace_setting_edited", key, value });
+      return;
+    }
+
+    if (key === "asrProvider" && value === "faster_whisper" && state.ui.runtimeCapabilities?.fasterWhisperAvailable === false) {
+      dispatch({ type: "load_failed", message: state.ui.runtimeCapabilities.unavailableReason });
+      return;
+    }
+    if (key === "ragEmbeddingDevice" && value === "gpu" && state.ui.runtimeCapabilities?.gpuEmbeddingAvailable === false) {
+      dispatch({ type: "load_failed", message: state.ui.runtimeCapabilities.unavailableReason });
       return;
     }
 
@@ -116,8 +133,10 @@ export function createWorkspaceSettingsActions({ state, dispatch }) {
             ...savedSettings,
           },
         });
-        const models = await loadFasterWhisperModels(savedSettings.asrProvider);
-        dispatch({ type: "faster_whisper_models_loaded", models });
+        if (canLoadLocalAsrModels(savedSettings.asrProvider, savedSettings.runtimeCapabilities)) {
+          const models = await loadFasterWhisperModels(savedSettings.asrProvider);
+          dispatch({ type: "faster_whisper_models_loaded", models });
+        }
       }
     } catch (error) {
       dispatch({
@@ -193,7 +212,11 @@ export function createWorkspaceSettingsActions({ state, dispatch }) {
   }
 
   async function onSaveProviderSettings() {
-    const nextUi = normalizeUiSettings(state.ui);
+    const normalizedUi = normalizeUiSettings(state.ui);
+    const nextUi = {
+      ...normalizedUi,
+      hfEndpoint: normalizedUi.hfEndpoint || HUGGINGFACE_OFFICIAL_ENDPOINT,
+    };
     if (nextUi.openaiBaseUrl && !isSaveableOpenaiBaseUrl(nextUi.openaiBaseUrl)) {
       dispatch({ type: "load_failed", message: "模型接口地址必须包含 http:// 或 https://。" });
       return;
@@ -293,8 +316,10 @@ export function createWorkspaceSettingsActions({ state, dispatch }) {
           ...savedSettings,
         },
       });
-      const models = await loadFasterWhisperModels(nextUi.asrProvider);
-      dispatch({ type: "faster_whisper_models_loaded", models });
+      if (canLoadLocalAsrModels(nextUi.asrProvider, nextUi.runtimeCapabilities)) {
+        const models = await loadFasterWhisperModels(nextUi.asrProvider);
+        dispatch({ type: "faster_whisper_models_loaded", models });
+      }
     } catch (error) {
       dispatch({
         type: "load_failed",
@@ -386,8 +411,10 @@ export function createWorkspaceSettingsActions({ state, dispatch }) {
           },
         });
       }
-      const models = await loadFasterWhisperModels(currentAsrProvider());
-      dispatch({ type: "faster_whisper_models_loaded", models });
+      if (canLoadLocalAsrModels(currentAsrProvider(), state.ui.runtimeCapabilities)) {
+        const models = await loadFasterWhisperModels(currentAsrProvider());
+        dispatch({ type: "faster_whisper_models_loaded", models });
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : "语音模型下载失败";
       if (!failedDispatched) {
@@ -433,7 +460,12 @@ export function createWorkspaceSettingsActions({ state, dispatch }) {
     };
     const downloadCompleted = new Promise((resolve, reject) => {
       unsubscribe = subscribeRagModelDownloadProgress(modelKey, (snapshot) => {
-        if (snapshot.status === "running" || snapshot.status === "completed") {
+        if (
+          snapshot.status === "running" ||
+          snapshot.status === "cancelling" ||
+          snapshot.status === "completed" ||
+          snapshot.status === "cancelled"
+        ) {
           dispatch({
             type: "rag_model_download_progress_updated",
             modelKey,
@@ -452,6 +484,9 @@ export function createWorkspaceSettingsActions({ state, dispatch }) {
         if (snapshot.status === "completed") {
           resolve();
         }
+        if (snapshot.status === "cancelled") {
+          resolve();
+        }
       });
     });
     try {
@@ -467,6 +502,15 @@ export function createWorkspaceSettingsActions({ state, dispatch }) {
           progress: 100,
           detail: started.detail,
           error: started.error,
+        });
+      } else if (isCancelledDownloadStatus(started)) {
+        dispatch({
+          type: "rag_model_download_progress_updated",
+          modelKey,
+          status: "cancelled",
+          progress: null,
+          detail: started.detail,
+          error: null,
         });
       } else {
         await downloadCompleted;
@@ -484,6 +528,16 @@ export function createWorkspaceSettingsActions({ state, dispatch }) {
       });
     } finally {
       unsubscribe();
+    }
+  }
+
+  async function onCancelRagModelDownload(modelKey) {
+    dispatch({ type: "rag_model_download_cancel_requested", modelKey });
+    try {
+      await cancelRagModelDownload(modelKey);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "RAG 模型取消失败";
+      dispatch({ type: "load_failed", message });
     }
   }
 
@@ -506,6 +560,7 @@ export function createWorkspaceSettingsActions({ state, dispatch }) {
     onDownloadFasterWhisperModel,
     onCancelFasterWhisperModelDownload,
     onDownloadRagModel,
+    onCancelRagModelDownload,
   };
 }
 

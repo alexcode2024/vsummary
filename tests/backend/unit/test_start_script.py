@@ -32,33 +32,46 @@ def test_backend_readiness_timeout_stops_before_frontend_launch() -> None:
         if line.strip().startswith("powershell -NoProfile -Command")
     )
     powershell_line = lines[powershell_index]
-    next_non_empty_index = next(
+    failure_start_index = next(
         index
         for index in range(powershell_index + 1, len(lines))
         if lines[index].strip()
     )
-    failure_start_index = next_non_empty_index
     failure_start = lines[failure_start_index].strip()
     frontend_index = next(
         index
         for index, line in enumerate(lines)
         if line.strip().startswith('start "vsummary-frontend"')
     )
-    failure_exit_index = next(
-        index
-        for index in range(failure_start_index + 1, frontend_index)
-        if lines[index].strip() == "exit /b 1"
-    )
-    failure_end_index = next(
-        index
-        for index in range(failure_exit_index + 1, frontend_index)
-        if lines[index].strip() == ")"
-    )
+    failure_depth = 0
+    failure_exit_index = None
+    failure_end_index = None
+    for index in range(failure_start_index, frontend_index):
+        line = lines[index].strip()
+        if not line:
+            continue
+        if line == "exit /b 1":
+            assert failure_depth == 1
+            failure_exit_index = index
+        if line == ")":
+            assert failure_depth == 1
+            failure_depth -= 1
+            failure_end_index = index
+            continue
+        failure_depth += line.count("(") - line.count(")")
 
     assert "AddSeconds(60)" in powershell_line
     assert "-TimeoutSec 2" in powershell_line
     assert "Start-Sleep -Milliseconds 500" in powershell_line
     assert "http://127.0.0.1:8001/api/health" in powershell_line
     assert failure_start == "if errorlevel 1 ("
-    assert failure_start_index == next_non_empty_index
+    assert failure_depth == 0
+    assert failure_exit_index is not None
+    assert failure_end_index is not None
     assert failure_start_index < failure_exit_index < failure_end_index < frontend_index
+    next_non_empty_after_end = next(
+        index
+        for index in range(failure_end_index + 1, len(lines))
+        if lines[index].strip()
+    )
+    assert next_non_empty_after_end == frontend_index

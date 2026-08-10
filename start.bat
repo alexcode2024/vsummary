@@ -59,7 +59,15 @@ if errorlevel 1 (
     exit /b 1
 )
 
-start "vsummary-backend" cmd /k set "PATH=%ENV_PATH%;%ENV_PATH%\Library\bin;%ENV_PATH%\Scripts;%PATH%" ^&^& cd /d "%ROOT%\src" ^&^& "%PYTHON%" -m backend.api.http.server --host 127.0.0.1 --port 8001
+start "vsummary-backend" cmd /k set "PATH=%ENV_PATH%;%ENV_PATH%\Library\bin;%ENV_PATH%\Scripts;%PATH%" ^&^& cd /d "%ROOT%\src" ^&^& "%PYTHON%" -m backend.api.http.server --host 0.0.0.0 --port 8001
+echo Waiting for backend readiness...
+powershell -NoProfile -Command "$deadline = (Get-Date).AddSeconds(60); while ($true) { $remainingMs = [int][Math]::Floor(($deadline - (Get-Date)).TotalMilliseconds); if ($remainingMs -le 0) { exit 1 }; try { $request = [System.Net.WebRequest]::Create('http://127.0.0.1:8001/api/health'); $request.Timeout = [Math]::Min(2000, $remainingMs); $request.ReadWriteTimeout = [Math]::Min(2000, $remainingMs); $response = $request.GetResponse(); if ($response.StatusCode -eq 200) { $response.Close(); exit 0 }; $response.Close() } catch [System.Net.WebException] {} catch { [Console]::Error.WriteLine($_.Exception.ToString()); exit 2 }; $remainingMs = [int][Math]::Floor(($deadline - (Get-Date)).TotalMilliseconds); if ($remainingMs -le 0) { exit 1 }; Start-Sleep -Milliseconds ([Math]::Min(500, $remainingMs)) }"
+if errorlevel 1 (
+    echo [error] Backend did not become ready within 60 seconds.
+    echo Check the vsummary-backend window for details.
+    pause
+    exit /b 1
+)
 start "vsummary-frontend" cmd /k cd /d "%FRONTEND%" ^&^& npm run dev
 
 echo Backend:  http://127.0.0.1:8001
